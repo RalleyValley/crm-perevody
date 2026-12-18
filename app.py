@@ -1,0 +1,944 @@
+"""CRM для бюро переводов.
+
+Приложение на Streamlit с входом по логину/паролю и ролями
+(админ / сотрудник). Работает в облаке (PostgreSQL + Streamlit Cloud)
+или локально на Mac (SQLite, файл «Запуск.command»).
+"""
+import json
+from datetime import date, timedelta
+
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+import db
+
+st.set_page_config(page_title="CRM бюро переводов", layout="wide")
+
+NO_TR = db.NO_TRANSLATOR
+STATUS_COLORS = {"Новый": "#8E8E93", "В работе": "#FF9F0A",
+                 "На проверке": "#BF5AF2", "Выполнен": "#34C759"}
+PALETTE = ["#007AFF", "#34C759", "#FF9F0A", "#BF5AF2", "#FF375F", "#8E8E93"]
+MONTHS_RU = ["янв", "фев", "мар", "апр", "май", "июн",
+             "июл", "авг", "сен", "окт", "ноя", "дек"]
+ROLE_LABELS = db.ROLE_LABELS
+ROLE_TO_EN = {v: k for k, v in ROLE_LABELS.items()}
+NEW_CLIENT = "＋ Новый клиент…"
+
+# ---------------------------------------------------------------- тема macOS
+
+st.markdown("""<style>
+:root { font-size: 17px; }
+.stApp, .stApp p, .stApp li, .stApp label,
+.stApp span:not([data-testid="stIconMaterial"]) {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+                 Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+/* иконки Streamlit — вернуть фирменный шрифт, иначе вместо стрелок видны слова */
+[data-testid="stIconMaterial"] {
+    font-family: "Material Symbols Rounded" !important;
+    font-feature-settings: 'liga' !important;
+    -webkit-font-feature-settings: 'liga' !important;
+    text-transform: none !important;
+    direction: ltr !important;
+    font-weight: normal !important;
+    font-style: normal !important;
+    letter-spacing: normal !important;
+    white-space: nowrap !important;
+}
+.block-container { padding: 2rem 1.8rem 2.4rem; max-width: 1520px; }
+[data-testid="stVerticalBlock"] { gap: 0.5rem; }
+h1 { font-size: 1.9rem !important; font-weight: 700 !important; letter-spacing: -0.02em; }
+h2 { font-size: 1.32rem !important; font-weight: 650 !important; }
+h3 { font-size: 1.06rem !important; font-weight: 600 !important; }
+/* кнопки */
+.stButton > button, .stDownloadButton > button, .stFormSubmitButton > button {
+    border-radius: 10px !important; border: none !important;
+    font-weight: 500 !important; padding: 0.36rem 1.05rem !important;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.10) !important;
+}
+.stButton > button:hover { filter: brightness(0.95); }
+/* сайдбар */
+[data-testid="stSidebar"] { background: #F5F5F7; border-right: 1px solid #E8E8ED; }
+[data-testid="stSidebar"] .block-container { padding-top: 0.9rem; }
+[data-testid="stSidebar"] [data-testid="stRadio"] label {
+    padding: 6px 10px; border-radius: 9px; font-size: 1.02rem; margin-bottom: 1px;
+}
+[data-testid="stSidebar"] [data-testid="stRadio"] label:hover { background: #E9E9EE; }
+[data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) {
+    background: #DFE7F5; font-weight: 600;
+}
+/* метрики */
+[data-testid="stMetric"] {
+    background: #F5F5F7; border-radius: 14px; padding: 13px 18px 11px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+}
+[data-testid="stMetricValue"] { font-size: 1.78rem; font-weight: 700; letter-spacing: -0.02em; }
+[data-testid="stMetricLabel"] { font-size: 0.85rem; color: #6E6E73; }
+/* таблицы, формы, карточки */
+[data-testid="stDataFrame"] { border-radius: 12px; border: 1px solid #E8E8ED; }
+[data-testid="stExpander"] { border-radius: 12px !important; border: 1px solid #E8E8ED !important; }
+[data-testid="stForm"] { border-radius: 12px; border: 1px solid #E8E8ED; }
+[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 12px !important; }
+[data-testid="stTextInput"] input, [data-testid="stNumberInput"] input,
+[data-testid="stDateInput"] input { border-radius: 8px !important; }
+[data-testid="stDialog"] [data-testid="stVerticalBlockBorderWrapper"] { border-radius: 16px !important; }
+/* скрыть служебное: кнопку Deploy, статус Running, меню разработчика */
+[data-testid="stToolbar"], [data-testid="stStatusWidget"],
+[data-testid="stAppDeployButton"], [data-testid="stDecoration"] {
+    display: none !important;
+}
+footer { visibility: hidden; }
+#MainMenu { visibility: hidden; }
+/* канбан */
+.badge { display: inline-block; padding: 2px 11px; border-radius: 999px;
+         font-size: 0.8rem; font-weight: 600; color: #fff; }
+</style>""", unsafe_allow_html=True)
+
+db.init_db()
+
+
+# ---------------------------------------------------------------- вход
+
+def login_page():
+    # окно входа строго по центру экрана
+    st.markdown("""<style>
+[data-testid="stMain"] > .stMainBlockContainer {
+    display: flex; flex-direction: column; justify-content: center;
+    min-height: calc(100vh - 4rem); max-width: 460px;
+    margin: 0 auto; padding-top: 0;
+}
+[data-testid="stMain"] > .stMainBlockContainer > [data-testid="stVerticalBlock"] {
+    justify-content: center;
+}
+[data-testid="stMain"] h1,
+[data-testid="stMain"] [data-testid="stCaptionContainer"] {
+    text-align: center;
+}
+[data-testid="stMain"] .stForm { text-align: left; }
+</style>""", unsafe_allow_html=True)
+    st.title("CRM бюро переводов")
+    st.caption("Вход для сотрудников бюро")
+    with st.form("login_form"):
+        username = st.text_input("Логин")
+        password = st.text_input("Пароль", type="password")
+        if st.form_submit_button("Войти", type="primary", width="stretch"):
+            user = db.check_login(username, password)
+            if user:
+                st.session_state["user"] = user
+                st.rerun()
+            else:
+                st.error("Неверный логин или пароль.")
+
+
+if "user" not in st.session_state:
+    login_page()
+    st.stop()
+
+
+# ---------------------------------------------------------------- helpers
+
+def money(v):
+    try:
+        if pd.isna(v):
+            return "—"
+        v = float(v)
+    except (TypeError, ValueError):
+        return "—"
+    return f"{v:,.0f}".replace(",", " ") + " ₽"
+
+
+def fmt_date(s):
+    try:
+        if s is None or pd.isna(s):
+            return "—"
+    except (TypeError, ValueError):
+        pass
+    s = str(s).strip()
+    if not s:
+        return "—"
+    try:
+        return date.fromisoformat(s[:10]).strftime("%d.%m.%Y")
+    except ValueError:
+        return "—"
+
+
+def _to_date(s):
+    try:
+        if s is None or pd.isna(s):
+            return None
+    except (TypeError, ValueError):
+        pass
+    s = str(s).strip()
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(s[:10])
+    except ValueError:
+        return None
+
+
+def _eq(a, b):
+    """Сравнение значений редактируемой таблицы с учётом NaN."""
+    try:
+        if pd.isna(a) and pd.isna(b):
+            return True
+    except (TypeError, ValueError):
+        pass
+    try:
+        return abs(float(a) - float(b)) < 1e-9
+    except (TypeError, ValueError):
+        return str(a) == str(b)
+
+
+def move_order(order_id, next_status):
+    db.update_order(
+        order_id, status=next_status,
+        completed_at=date.today().isoformat() if next_status == "Выполнен" else "")
+
+
+def _ed_key(prefix):
+    """Ключ таблицы, сбрасываемый после удаления строк (чтобы чистились галочки)."""
+    v = st.session_state.get(prefix + "_v", 0)
+    return f"{prefix}_{v}", v
+
+
+def _bump_key(prefix):
+    st.session_state[prefix + "_v"] = st.session_state.get(prefix + "_v", 0) + 1
+
+
+@st.dialog("Подтверждение удаления")
+def confirm_delete_dialog(labels, do_delete):
+    st.warning("Удалить безвозвратно (" + str(len(labels)) + " шт.): "
+               + ", ".join(labels) + "?")
+    c1, c2 = st.columns(2)
+    if c1.button("Удалить", type="primary", width="stretch"):
+        deleted, failed = do_delete()
+        if failed:
+            st.error("Не удалось удалить (есть связанные заказы): "
+                     + ", ".join(failed))
+            if st.button("Готово", width="stretch"):
+                st.rerun()
+        else:
+            st.rerun()
+    if c2.button("Отмена", width="stretch"):
+        st.rerun()
+
+
+# ---------------------------------------------------------------- новый заказ
+
+@st.dialog("Новый заказ", width="large")
+def add_order_dialog():
+    clients_df = db.df_clients_stats()
+    tr_df = db.df_translators_stats()
+    rates_df = db.df_rates()
+    if rates_df.empty:
+        st.warning("Сначала добавьте расценки (раздел «Расценки»).")
+        return
+    pairs = sorted(rates_df["lang_pair"].unique().tolist())
+    c1, c2 = st.columns(2)
+    client_choice = c1.selectbox("Клиент", [NEW_CLIENT] + clients_df["name"].tolist())
+    pair = c2.selectbox("Языковая пара", pairs)
+    new_name = ""
+    if client_choice == NEW_CLIENT:
+        new_name = c1.text_input("Имя нового клиента",
+                                 placeholder="Например: ООО «Ромашка»")
+    topics_for_pair = sorted(rates_df.loc[rates_df["lang_pair"] == pair, "topic"].tolist())
+    topic = c2.selectbox("Тематика", topics_for_pair)
+    pages = c1.number_input("Объём, страниц", min_value=0.5, max_value=10000.0,
+                            value=5.0, step=0.5)
+    translator = c2.selectbox("Исполнитель (необязательно)",
+                              [NO_TR] + tr_df["name"].tolist())
+    due = st.date_input("Срок сдачи", value=date.today() + timedelta(days=7))
+    rate_row = rates_df.loc[(rates_df["lang_pair"] == pair) & (rates_df["topic"] == topic),
+                            "price_per_page"]
+    if rate_row.empty:
+        st.error("Для этой пары и тематики нет расценки — добавьте её в разделе «Расценки».")
+        return
+    rate_val = float(rate_row.iloc[0])
+    st.info(f"Расчёт стоимости: {pages:g} стр. × {money(rate_val)} = {money(rate_val * pages)}")
+    if st.button("Создать заказ", type="primary", width="stretch"):
+        if client_choice == NEW_CLIENT:
+            if not new_name.strip():
+                st.error("Введите имя нового клиента.")
+                return
+            client_id = db.add_client(new_name)
+        else:
+            client_id = int(clients_df.loc[clients_df["name"] == client_choice, "id"].iloc[0])
+        tr_id = None
+        if translator != NO_TR:
+            tr_id = int(tr_df.loc[tr_df["name"] == translator, "id"].iloc[0])
+        db.add_order(client_id, tr_id, pair, topic, pages, due.isoformat())
+        st.rerun()
+
+
+# ---------------------------------------------------------------- страницы
+
+def render_dashboard():
+    role = st.session_state["user"]["role"]
+    m = db.dashboard_stats()
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Заказов в работе", m["v_rabote"])
+    c2.metric("Новых заказов", m["novyh"])
+    if role == "admin":
+        c3.metric("Доход (выполненные)", money(m["income"]))
+        c4.metric("Средний чек", money(m["avg_check"]))
+    else:
+        c3.metric("На проверке", m["na_proverke"])
+        c4.metric("Выполнено, шт.", m["done"])
+
+    left, right = st.columns(2)
+    with left:
+        st.subheader("Активные заказы по тематикам")
+        tdf = db.topics_active()
+        if tdf.empty:
+            st.info("Активных заказов нет.")
+        else:
+            fig = px.pie(tdf, names="topic", values="cnt", hole=0.45,
+                         color_discrete_sequence=PALETTE)
+            fig.update_layout(margin=dict(l=10, r=10, t=10, b=10), height=330)
+            st.plotly_chart(fig, config={"displayModeBar": False})
+    with right:
+        st.subheader("Заказы по статусам")
+        sdf = db.status_counts().set_index("status").reindex(db.STATUSES).fillna(0).reset_index()
+        sdf["cnt"] = sdf["cnt"].astype(int)
+        fig = px.bar(sdf, x="cnt", y="status", orientation="h", color="status",
+                     color_discrete_map=STATUS_COLORS, text="cnt")
+        fig.update_traces(textposition="outside", textfont_size=13,
+                          cliponaxis=False, width=0.55)
+        fig.update_layout(margin=dict(l=10, r=40, t=10, b=10), height=330,
+                          showlegend=False,
+                          yaxis=dict(categoryorder="array", categoryarray=db.STATUSES[::-1],
+                                     title=None, tickfont=dict(size=13)),
+                          xaxis=dict(visible=False, range=[0, sdf["cnt"].max() * 1.18]),
+                          paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+        st.plotly_chart(fig, config={"displayModeBar": False})
+
+    if role == "admin":
+        st.subheader("Доход по месяцам (выполненные заказы)")
+        periods = ["3 месяца", "6 месяцев", "12 месяцев", "Всё время"]
+        if hasattr(st, "segmented_control"):
+            period = st.segmented_control("Период", periods, default="6 месяцев",
+                                          key="inc_period")
+        else:
+            period = st.radio("Период", periods, horizontal=True, key="inc_period")
+        period = period or "6 месяцев"
+        idf = db.income_by_month()
+        if idf.empty:
+            st.info("Пока нет выполненных заказов.")
+        else:
+            n = {"3 месяца": 3, "6 месяцев": 6, "12 месяцев": 12, "Всё время": None}[period]
+            if n:
+                idf = idf.tail(n)
+            idf["label"] = [f"{MONTHS_RU[int(ym[5:7]) - 1]} {ym[:4]}" for ym in idf["ym"]]
+            idf["txt"] = [f"{v:,.0f}".replace(",", " ") for v in idf["total"]]
+            fig = px.bar(idf, x="label", y="total", color_discrete_sequence=["#007AFF"],
+                         text="txt")
+            fig.update_traces(textposition="outside", textfont_size=12,
+                              cliponaxis=False,
+                              hovertemplate="%{x}: %{y:,.0f} ₽<extra></extra>")
+            fig.update_layout(margin=dict(l=10, r=10, t=18, b=10), height=330,
+                              xaxis_title=None,
+                              yaxis=dict(visible=False,
+                                         range=[0, idf["total"].max() * 1.18]),
+                              paper_bgcolor="rgba(0,0,0,0)",
+                              plot_bgcolor="rgba(0,0,0,0)")
+            st.plotly_chart(fig, config={"displayModeBar": False})
+
+
+@st.fragment(run_every="300s")
+def dashboard_fragment():
+    render_dashboard()
+
+
+def page_dashboard():
+    st.header("Дашборд")
+    tc, bc = st.columns([3, 1.4], vertical_alignment="center")
+    with tc:
+        auto = st.toggle("Автообновление (раз в 5 минут)", value=True, key="dash_auto",
+                         help="Заказы, добавленные коллегами на другом компьютере, "
+                              "появляются здесь сами. Если рядом никто не работает — "
+                              "можно выключить.")
+    with bc:
+        if st.button("Обновить сейчас", width="stretch"):
+            st.rerun()
+    if auto:
+        dashboard_fragment()
+    else:
+        render_dashboard()
+
+
+def page_orders():
+    st.header("Заказы")
+    st.caption("Таблицу можно править прямо здесь: статус, объём, срок и исполнитель "
+               "сохраняются автоматически. Стоимость пересчитывается по расценкам. "
+               "Для удаления отметьте строки галочкой «Удалить» и нажмите красную кнопку.")
+    df = db.df_orders()
+    clients_df = db.df_clients_stats()
+    tr_df = db.df_translators_stats()
+    pairs = sorted(db.df_rates()["lang_pair"].unique().tolist()) or ["—"]
+
+    if st.button("Добавить заказ", type="primary"):
+        add_order_dialog()
+
+    if df.empty:
+        st.info("Заказов пока нет. Нажмите «Добавить заказ».")
+        return
+
+    display = pd.DataFrame({
+        "№": df["number"].astype(str),
+        "Клиент": df["client"],
+        "Языковая пара": df["lang_pair"],
+        "Тематика": df["topic"],
+        "Страниц": df["pages"].astype(float),
+        "Стоимость": [money(p) for p in df["price"]],
+        "Статус": df["status"],
+        "Срок": [_to_date(s) for s in df["due_date"]],
+        "Исполнитель": df["translator"].fillna(NO_TR),
+        "Создан": [_to_date(s) for s in df["created_at"]],
+        "Удалить": False,
+    })
+    display.index = pd.Index(df["id"].astype(int))
+    disp = display
+    client_to_id = {v: int(k) for k, v in zip(clients_df["id"], clients_df["name"])}
+    tr_to_id = {v: int(k) for k, v in zip(tr_df["id"], tr_df["name"])}
+    id_to_num = {int(r.id): int(r.number) for r in df.itertuples()}
+
+    h = st.slider("Высота таблицы", 260, 1200, 640, step=20, key="orders_h",
+                  help="Потяните ползунок, чтобы сделать таблицу выше или ниже")
+    key, v = _ed_key("orders_ed")
+    ed = st.data_editor(
+        disp, hide_index=True, num_rows="fixed", width="stretch", height=int(h),
+        key=key,
+        column_order=["Удалить", "№", "Клиент", "Языковая пара", "Тематика", "Страниц",
+                      "Стоимость", "Статус", "Срок", "Исполнитель", "Создан"],
+        column_config={
+            "№": st.column_config.TextColumn("№", disabled=True,
+                help="Номер заказа"),
+            "Клиент": st.column_config.SelectboxColumn("Клиент", options=clients_df["name"].tolist(), required=True),
+            "Языковая пара": st.column_config.SelectboxColumn("Языковая пара", options=pairs, required=True),
+            "Тематика": st.column_config.SelectboxColumn("Тематика", options=db.TOPICS, required=True),
+            "Страниц": st.column_config.NumberColumn("Страниц", min_value=0.5, step=0.5),
+            "Стоимость": st.column_config.TextColumn("Стоимость", disabled=True),
+            "Статус": st.column_config.SelectboxColumn("Статус", options=db.STATUSES, required=True),
+            "Срок": st.column_config.DateColumn("Срок", format="DD.MM.YYYY"),
+            "Исполнитель": st.column_config.SelectboxColumn("Исполнитель", options=[NO_TR] + tr_df["name"].tolist()),
+            "Создан": st.column_config.DateColumn("Создан", format="DD.MM.YYYY", disabled=True),
+            "Удалить": st.column_config.CheckboxColumn("Удалить",
+                help="Отметьте строки и нажмите «Удалить отмеченные»"),
+        },
+    )
+
+    changed_any = False
+    cmp_cols = ["Клиент", "Языковая пара", "Тематика", "Страниц", "Статус", "Срок", "Исполнитель"]
+    for oid in ed.index:
+        if oid not in disp.index:
+            continue
+        row_e, row_b = ed.loc[oid], disp.loc[oid]
+        changed = [c for c in cmp_cols if not _eq(row_e[c], row_b[c])]
+        if not changed:
+            continue
+        changed_any = True
+        upd = {}
+        if "Клиент" in changed:
+            upd["client_id"] = client_to_id[row_e["Клиент"]]
+        if "Исполнитель" in changed:
+            upd["translator_id"] = tr_to_id.get(row_e["Исполнитель"])
+        if "Страниц" in changed:
+            upd["pages"] = float(row_e["Страниц"] or 0)
+        if {"Языковая пара", "Тематика", "Страниц"} & set(changed):
+            rate = db.find_rate(row_e["Языковая пара"], row_e["Тематика"])
+            if rate is not None:
+                upd["price"] = round(rate * float(row_e["Страниц"] or 0), 2)
+        if "Статус" in changed:
+            upd["status"] = row_e["Статус"]
+            upd["completed_at"] = date.today().isoformat() if row_e["Статус"] == "Выполнен" else ""
+        if "Срок" in changed:
+            upd["due_date"] = "" if pd.isna(row_e["Срок"]) else str(row_e["Срок"])[:10]
+        db.update_order(int(oid), **upd)
+    if changed_any:
+        st.rerun()
+
+    sel_ids = [int(i) for i in ed.index if bool(ed.loc[i, "Удалить"])]
+    if st.button(f"Удалить отмеченные ({len(sel_ids)})", type="primary",
+                 disabled=not sel_ids, key="del_orders"):
+        def _do():
+            for oid in sel_ids:
+                db.delete_order(oid)
+            _bump_key("orders_ed")
+            return len(sel_ids), []
+        confirm_delete_dialog([f"№{id_to_num[i]}" for i in sel_ids], _do)
+
+
+def page_kanban():
+    st.header("Канбан-доска")
+    st.caption("Стрелка → передвигает карточку в следующий столбец, ← возвращает назад. "
+               "При наведении на кнопку подсказка, куда переедет заказ. Статус можно "
+               "менять и в разделе «Заказы».")
+    df = db.df_orders()
+    cols = st.columns(len(db.STATUSES))
+    for i, (col, status) in enumerate(zip(cols, db.STATUSES)):
+        sub = df[df["status"] == status]
+        with col:
+            st.markdown(f'<span class="badge" style="background:{STATUS_COLORS[status]}">'
+                        f"{status} · {len(sub)}</span>", unsafe_allow_html=True)
+            st.write("")
+            if sub.empty:
+                st.caption("пусто")
+            for r in sub.itertuples():
+                with st.container(border=True):
+                    st.markdown(f"**№{int(r.number)}** · {r.client}")
+                    st.caption(f"{r.lang_pair} · {r.topic}")
+                    st.caption(f"{money(r.price)} · срок {fmt_date(r.due_date)}")
+                    b1, b2 = st.columns(2)
+                    if i > 0:
+                        b1.button("←", key=f"mvb_{int(r.id)}", on_click=move_order,
+                                  args=(int(r.id), db.STATUSES[i - 1]), width="stretch",
+                                  help=f"Вернуть в «{db.STATUSES[i - 1]}»")
+                    if i < len(db.STATUSES) - 1:
+                        b2.button("→", key=f"mvf_{int(r.id)}", on_click=move_order,
+                                  args=(int(r.id), db.STATUSES[i + 1]), width="stretch",
+                                  help=f"Передвинуть в «{db.STATUSES[i + 1]}»")
+
+
+def page_clients():
+    st.header("Клиенты")
+    df = db.df_clients_stats()
+    disp = pd.DataFrame({
+        "Название / имя": df["name"],
+        "Контактное лицо": df["contact"],
+        "Телефон": df["phone"],
+        "E-mail": df["email"],
+        "Заметки": df["notes"],
+        "Заказов": df["orders_cnt"],
+        "Удалить": False,
+    })
+    disp = disp.set_index(pd.Index(df["id"].astype(int)))
+    id_to_name = {int(r.id): r.name for r in df.itertuples()}
+
+    key, v = _ed_key("clients_ed")
+    ed = st.data_editor(
+        disp, hide_index=True, num_rows="fixed", width="stretch",
+        key=key,
+        column_order=["Удалить", "Название / имя", "Контактное лицо", "Телефон",
+                      "E-mail", "Заметки", "Заказов"],
+        column_config={
+            "Название / имя": st.column_config.TextColumn("Название / имя", required=True),
+            "Контактное лицо": st.column_config.TextColumn("Контактное лицо"),
+            "Телефон": st.column_config.TextColumn("Телефон"),
+            "E-mail": st.column_config.TextColumn("E-mail"),
+            "Заметки": st.column_config.TextColumn("Заметки"),
+            "Заказов": st.column_config.NumberColumn("Заказов", disabled=True),
+            "Удалить": st.column_config.CheckboxColumn("Удалить",
+                help="Отметьте строки и нажмите «Удалить отмеченные»"),
+        },
+    )
+    fields = {"Название / имя": "name", "Контактное лицо": "contact", "Телефон": "phone",
+              "E-mail": "email", "Заметки": "notes"}
+    upd_any = False
+    for oid in ed.index:
+        if oid not in disp.index:
+            continue
+        row_e, row_b = ed.loc[oid], disp.loc[oid]
+        upd = {}
+        for col, field in fields.items():
+            if not _eq(row_e[col], row_b[col]):
+                upd[field] = "" if pd.isna(row_e[col]) else str(row_e[col])
+        if upd:
+            upd_any = True
+            db.update_client(int(oid), **upd)
+    if upd_any:
+        st.rerun()
+
+    sel_ids = [int(i) for i in ed.index if bool(ed.loc[i, "Удалить"])]
+    if st.button(f"Удалить отмеченные ({len(sel_ids)})", type="primary",
+                 disabled=not sel_ids, key="del_clients"):
+        def _do():
+            ok, failed = 0, []
+            for cid in sel_ids:
+                if db.delete_client(cid):
+                    ok += 1
+                else:
+                    failed.append(id_to_name[cid])
+            _bump_key("clients_ed")
+            return ok, failed
+        confirm_delete_dialog([id_to_name[i] for i in sel_ids], _do)
+
+    with st.expander("Добавить клиента"):
+        with st.form("add_client_form", clear_on_submit=True):
+            n = st.text_input("Название или имя")
+            contact = st.text_input("Контактное лицо")
+            phone = st.text_input("Телефон")
+            email = st.text_input("E-mail")
+            notes = st.text_input("Заметки")
+            if st.form_submit_button("Добавить", type="primary"):
+                if n.strip():
+                    db.add_client(n, contact, phone, email, notes)
+                    st.rerun()
+                else:
+                    st.warning("Введите название или имя клиента.")
+
+
+def page_translators():
+    st.header("Переводчики")
+    df = db.df_translators_stats()
+    disp = pd.DataFrame({
+        "Имя": df["name"],
+        "Языки": df["langs"],
+        "Заметки": df["notes"],
+        "Загрузка": df["active_cnt"],
+        "Удалить": False,
+    })
+    disp = disp.set_index(pd.Index(df["id"].astype(int)))
+    id_to_name = {int(r.id): r.name for r in df.itertuples()}
+
+    key, v = _ed_key("tr_ed")
+    ed = st.data_editor(
+        disp, hide_index=True, num_rows="fixed", width="stretch",
+        key=key,
+        column_order=["Удалить", "Имя", "Языки", "Заметки", "Загрузка"],
+        column_config={
+            "Имя": st.column_config.TextColumn("Имя", required=True),
+            "Языки": st.column_config.TextColumn("Языки"),
+            "Заметки": st.column_config.TextColumn("Заметки"),
+            "Загрузка": st.column_config.ProgressColumn(
+                "Загрузка", min_value=0, max_value=5, format="%d",
+                help="Активных заказов (Новый / В работе / На проверке)"),
+            "Удалить": st.column_config.CheckboxColumn("Удалить",
+                help="Отметьте строки и нажмите «Удалить отмеченные»"),
+        },
+    )
+    upd_any = False
+    for oid in ed.index:
+        if oid not in disp.index:
+            continue
+        row_e, row_b = ed.loc[oid], disp.loc[oid]
+        upd = {}
+        for col, field in [("Имя", "name"), ("Языки", "langs"), ("Заметки", "notes")]:
+            if not _eq(row_e[col], row_b[col]):
+                upd[field] = "" if pd.isna(row_e[col]) else str(row_e[col])
+        if upd:
+            upd_any = True
+            db.update_translator(int(oid), **upd)
+    if upd_any:
+        st.rerun()
+
+    sel_ids = [int(i) for i in ed.index if bool(ed.loc[i, "Удалить"])]
+    if st.button(f"Удалить отмеченные ({len(sel_ids)})", type="primary",
+                 disabled=not sel_ids, key="del_trs"):
+        def _do():
+            ok, failed = 0, []
+            for tid in sel_ids:
+                if db.delete_translator(tid):
+                    ok += 1
+                else:
+                    failed.append(id_to_name[tid])
+            _bump_key("tr_ed")
+            return ok, failed
+        confirm_delete_dialog([id_to_name[i] for i in sel_ids], _do)
+
+    with st.expander("Добавить переводчика"):
+        with st.form("add_tr_form", clear_on_submit=True):
+            n = st.text_input("Имя")
+            langs = st.text_input("Языки (например: Английский, Немецкий)")
+            if st.form_submit_button("Добавить", type="primary"):
+                if n.strip():
+                    db.add_translator(n, langs)
+                    st.rerun()
+                else:
+                    st.warning("Введите имя переводчика.")
+
+
+def page_rates():
+    st.header("Расценки")
+    st.caption("Цена за одну переводческую страницу (1800 знаков с пробелами). "
+               "Стоимость заказа считается автоматически: объём в страницах × расценка. "
+               "Раздел виден только админу.")
+    df = db.df_rates()
+    disp = pd.DataFrame({
+        "Языковая пара": df["lang_pair"],
+        "Тематика": df["topic"],
+        "Цена за страницу": df["price_per_page"].astype(float),
+        "Удалить": False,
+    })
+    disp = disp.set_index(pd.Index(df["id"].astype(int)))
+    id_to_label = {int(r.id): f"{r.lang_pair} · {r.topic}" for r in df.itertuples()}
+
+    key, v = _ed_key("rates_ed")
+    ed = st.data_editor(
+        disp, hide_index=True, num_rows="fixed", width="stretch",
+        key=key,
+        column_order=["Удалить", "Языковая пара", "Тематика", "Цена за страницу"],
+        column_config={
+            "Языковая пара": st.column_config.TextColumn("Языковая пара", required=True),
+            "Тематика": st.column_config.SelectboxColumn("Тематика", options=db.TOPICS, required=True),
+            "Цена за страницу": st.column_config.NumberColumn("Цена за страницу", min_value=0.0, step=50.0),
+            "Удалить": st.column_config.CheckboxColumn("Удалить",
+                help="Отметьте строки и нажмите «Удалить отмеченные»"),
+        },
+    )
+    upd_any = False
+    for oid in ed.index:
+        if oid not in disp.index:
+            continue
+        row_e, row_b = ed.loc[oid], disp.loc[oid]
+        upd = {}
+        if not _eq(row_e["Языковая пара"], row_b["Языковая пара"]):
+            upd["lang_pair"] = str(row_e["Языковая пара"])
+        if not _eq(row_e["Тематика"], row_b["Тематика"]):
+            upd["topic"] = str(row_e["Тематика"])
+        if not _eq(row_e["Цена за страницу"], row_b["Цена за страницу"]):
+            upd["price_per_page"] = float(row_e["Цена за страницу"])
+        if upd:
+            ok = db.update_rate(int(oid), **upd)
+            if not ok:
+                st.error("Не удалось сохранить: расценка для такой пары и тематики уже существует.")
+            else:
+                upd_any = True
+    if upd_any:
+        st.rerun()
+
+    sel_ids = [int(i) for i in ed.index if bool(ed.loc[i, "Удалить"])]
+    if st.button(f"Удалить отмеченные ({len(sel_ids)})", type="primary",
+                 disabled=not sel_ids, key="del_rates"):
+        def _do():
+            for rid in sel_ids:
+                db.delete_rate(rid)
+            _bump_key("rates_ed")
+            return len(sel_ids), []
+        confirm_delete_dialog([id_to_label[i] for i in sel_ids], _do)
+
+    with st.expander("Добавить расценку"):
+        with st.form("add_rate_form", clear_on_submit=True):
+            pair = st.text_input("Языковая пара (например: Английский → Русский)")
+            topic = st.selectbox("Тематика", db.TOPICS)
+            price = st.number_input("Цена за страницу, ₽", min_value=0.0, value=500.0, step=50.0)
+            if st.form_submit_button("Добавить", type="primary"):
+                if pair.strip():
+                    if db.add_rate(pair, topic, price):
+                        st.rerun()
+                    else:
+                        st.error("Такая языковая пара с этой тематикой уже есть.")
+                else:
+                    st.warning("Введите языковую пару.")
+
+
+def page_users():
+    st.header("Пользователи")
+    st.caption("Каждый сотрудник входит со своим логином и паролем. "
+               "Админ видит всё, включая деньги и расценки; сотрудник — заказы, "
+               "канбан, клиентов и переводчиков. Пароли хранятся только в виде хэша.")
+    me = st.session_state["user"]
+    df = db.get_users()
+    disp = pd.DataFrame({
+        "Логин": df["username"],
+        "Имя": df["display_name"],
+        "Роль": df["role"].map(ROLE_LABELS),
+        "Создан": [_to_date(s) for s in df["created_at"]],
+        "Удалить": False,
+    })
+    disp = disp.set_index(pd.Index(df["id"].astype(int)))
+    id_to_label = {int(r.id): f"{r.display_name} ({r.username})" for r in df.itertuples()}
+
+    key, v = _ed_key("users_ed")
+    ed = st.data_editor(
+        disp, hide_index=True, num_rows="fixed", width="stretch",
+        key=key,
+        column_order=["Удалить", "Логин", "Имя", "Роль", "Создан"],
+        column_config={
+            "Логин": st.column_config.TextColumn("Логин", required=True),
+            "Имя": st.column_config.TextColumn("Имя (как показывать)"),
+            "Роль": st.column_config.SelectboxColumn("Роль",
+                options=list(ROLE_LABELS.values()), required=True),
+            "Создан": st.column_config.DateColumn("Создан", format="DD.MM.YYYY", disabled=True),
+            "Удалить": st.column_config.CheckboxColumn("Удалить"),
+        },
+    )
+    upd_any = False
+    for uid in ed.index:
+        if uid not in disp.index:
+            continue
+        row_e, row_b = ed.loc[uid], disp.loc[uid]
+        upd = {}
+        if not _eq(row_e["Логин"], row_b["Логин"]):
+            upd["username"] = str(row_e["Логин"]).strip()
+        if not _eq(row_e["Имя"], row_b["Имя"]):
+            upd["display_name"] = "" if pd.isna(row_e["Имя"]) else str(row_e["Имя"])
+        if not _eq(row_e["Роль"], row_b["Роль"]):
+            if int(uid) == me["id"]:
+                st.warning("Свою роль менять нельзя — иначе разжалуете сами себя.")
+            else:
+                upd["role"] = ROLE_TO_EN[str(row_e["Роль"])]
+        if upd:
+            ok = db.update_user(int(uid), **upd)
+            if not ok:
+                st.error("Не удалось сохранить: такой логин уже существует.")
+            else:
+                upd_any = True
+                if int(uid) == me["id"] and "display_name" in upd:
+                    me["display_name"] = upd["display_name"] or me["username"]
+    if upd_any:
+        st.rerun()
+
+    sel_ids = [int(i) for i in ed.index
+               if bool(ed.loc[i, "Удалить"]) and int(i) != me["id"]]
+    if me["id"] in [int(i) for i in ed.index if bool(ed.loc[i, "Удалить"])]:
+        st.caption("Свою учётную запись удалить нельзя — галочка напротив вас игнорируется.")
+    if st.button(f"Удалить отмеченные ({len(sel_ids)})", type="primary",
+                 disabled=not sel_ids, key="del_users"):
+        def _do():
+            ok, failed = 0, []
+            for uid in sel_ids:
+                if db.delete_user(uid):
+                    ok += 1
+                else:
+                    failed.append(id_to_label[uid])
+            _bump_key("users_ed")
+            return ok, failed
+        confirm_delete_dialog([id_to_label[i] for i in sel_ids], _do)
+
+    with st.expander("Добавить пользователя"):
+        with st.form("add_user_form", clear_on_submit=True):
+            un = st.text_input("Логин")
+            dn = st.text_input("Имя (как показывать)")
+            pw = st.text_input("Пароль", type="password")
+            role = st.selectbox("Роль", list(ROLE_LABELS.values()))
+            if st.form_submit_button("Добавить", type="primary"):
+                if not un.strip() or not pw:
+                    st.warning("Введите логин и пароль.")
+                elif db.add_user(un, pw, dn, ROLE_TO_EN[role]):
+                    st.rerun()
+                else:
+                    st.error("Такой логин уже есть.")
+
+    with st.expander("Сменить пароль любому пользователю"):
+        with st.form("chpw_form", clear_on_submit=True):
+            df_u = db.get_users()
+            labels = [f"{r.display_name} ({r.username})" for r in df_u.itertuples()]
+            who = st.selectbox("Для кого", labels)
+            pw1 = st.text_input("Новый пароль", type="password")
+            if st.form_submit_button("Сменить", type="primary"):
+                if not pw1:
+                    st.warning("Введите новый пароль.")
+                else:
+                    uid = int(df_u.iloc[labels.index(who)]["id"])
+                    db.update_password(uid, pw1)
+                    st.success("Пароль изменён.")
+
+
+@st.dialog("Восстановление данных")
+def confirm_restore_dialog(data):
+    st.warning("Текущие заказы, клиенты, переводчики и расценки будут заменены "
+               "данными из копии. Учётные записи останутся. Продолжить?")
+    c1, c2 = st.columns(2)
+    if c1.button("Восстановить", type="primary", width="stretch"):
+        total, err = db.import_json(data)
+        if err:
+            st.error(err)
+            if st.button("Готово", width="stretch"):
+                st.rerun()
+        else:
+            for p in ("orders_ed", "clients_ed", "tr_ed", "rates_ed", "users_ed"):
+                _bump_key(p)
+            st.rerun()
+    if c2.button("Отмена", width="stretch"):
+        st.rerun()
+
+
+@st.dialog("Точно удалить всё?")
+def confirm_clear_dialog():
+    st.error("Вы уверены? Точно? Это действие НЕОБРАТИМО: будут стёрты все заказы, "
+             "клиенты, переводчики и расценки. Восстановить их будет нельзя.")
+    c1, c2 = st.columns(2)
+    if c1.button("Да, удалить всё безвозвратно", type="primary", width="stretch"):
+        db.clear_all_data()
+        for p in ("orders_ed", "clients_ed", "tr_ed", "rates_ed"):
+            _bump_key(p)
+        st.rerun()
+    if c2.button("Отмена", width="stretch"):
+        st.rerun()
+
+
+def page_backups():
+    st.header("Резервные копии")
+    st.caption("Копия содержит заказы, клиентов, переводчиков и расценки. "
+               "Учётные записи (логины и пароли) в копию не входят — их нельзя "
+               "случайно потерять или унести. Так же копия используется для переноса "
+               "данных с компьютера в облако и обратно.")
+    st.subheader("Скачать копию")
+    st.download_button("Скачать копию данных (JSON)",
+                       data=db.export_json(),
+                       file_name=f"crm_backup_{date.today().isoformat()}.json",
+                       mime="application/json")
+
+    st.divider()
+    st.subheader("Восстановить из копии")
+    up = st.file_uploader("Файл копии (.json)", type=["json"])
+    if up is not None:
+        try:
+            data = json.loads(up.getvalue().decode("utf-8"))
+            assert isinstance(data, dict) and all(
+                k in data and isinstance(data[k], list)
+                for k in ("clients", "translators", "rates", "orders"))
+        except Exception:
+            st.error("Не удалось прочитать файл — это не копия этой CRM.")
+            data = None
+        if data is not None:
+            st.info(f"В копии: клиентов {len(data['clients'])}, переводчиков "
+                    f"{len(data['translators'])}, расценок {len(data['rates'])}, "
+                    f"заказов {len(data['orders'])}.")
+            if st.button("Восстановить (заменить текущие данные)", type="primary"):
+                confirm_restore_dialog(data)
+
+    st.divider()
+    st.subheader("Начать с чистого листа")
+    st.caption("Удаляет все демо-данные и рабочие записи одним нажатием. "
+               "Учётные записи остаются. Доступно только администратору: "
+               "перед удалением нужно ввести пароль.")
+    pw = st.text_input("Пароль администратора", type="password", key="clear_pw")
+    if st.button("Очистить все данные"):
+        if not pw:
+            st.warning("Сначала введите пароль администратора — без него удаление не начнётся.")
+        elif db.check_login(st.session_state["user"]["username"], pw):
+            confirm_clear_dialog()
+        else:
+            st.error("Неверный пароль. Данные не тронуты.")
+
+
+# ---------------------------------------------------------------- навигация
+
+PAGES = {
+    "Дашборд": (page_dashboard, None),
+    "Заказы": (page_orders, None),
+    "Канбан": (page_kanban, None),
+    "Клиенты": (page_clients, None),
+    "Переводчики": (page_translators, None),
+    "Расценки": (page_rates, "admin"),
+    "Пользователи": (page_users, "admin"),
+    "Резервные копии": (page_backups, "admin"),
+}
+
+role = st.session_state["user"]["role"]
+
+with st.sidebar:
+    st.title("CRM бюро переводов")
+    visible = [name for name, (_fn, req) in PAGES.items()
+               if req is None or req == role]
+    page = st.radio("Раздел", visible, label_visibility="collapsed")
+    st.divider()
+    u = st.session_state["user"]
+    st.caption(f"Вы вошли как **{u['display_name']}**")
+    with st.expander("Сменить свой пароль"):
+        with st.form("own_pw_form", clear_on_submit=True):
+            pw = st.text_input("Новый пароль", type="password")
+            if st.form_submit_button("Сменить", width="stretch"):
+                if pw:
+                    db.update_password(u["id"], pw)
+                    st.success("Пароль изменён.")
+                else:
+                    st.warning("Введите новый пароль.")
+    if st.button("Выйти"):
+        del st.session_state["user"]
+        st.rerun()
+
+PAGES[page][0]()
